@@ -154,7 +154,7 @@ async function device(name) {
     await d.cmd("/sync setup"); await waitFor(() => d.view().then((v) => v === "sync-setup"));
     await d.fill("url", workerUrl); await d.fill("token", TOKEN); await d.click("submit");
     await waitFor(() => d.view().then((v) => v === null));
-    await waitFor(() => d.hint().then((h) => /^(Synced|Uploaded|Sync failed|Sync auth failed|Cloud has)/.test(h)), 15000);
+    await waitFor(() => d.hint().then((h) => /^(Synced|Uploaded|Sync failed|Sync auth failed|Your Worker already has notes|Checking the copy)/.test(h)), 15000);
     await d.settle();
     return d.hint();
   };
@@ -231,6 +231,10 @@ console.log(`\n--- (2) NEW app × OLD Worker (${OLD_WORKER_REV}): byte-identical
 console.log("\n--- (3) NEW app × NEW Worker: generations, 304, 412 → pull → card → Keep → 204 (G-D4 on the self-hosted path)");
 {
   appRoot = TXTSHELL;
+  // The new Worker's store still holds part (1)'s notes, under the old-app browser's key, and the new
+  // app no longer overwrites another browser's notes on a first push (M2; part 6). Give it what the
+  // README smoke test leaves behind instead: a 0-byte blob, which holds nobody's notes.
+  { const r = await fetch(`${NEW}/v1/blocks`, { method: "PUT", headers: { Authorization: `Bearer ${TOKEN}` }, body: "" }); check(r.status === 200, `store reset to a 0-byte blob at ${r.headers.get("etag")}, as the README smoke test leaves it`); }
   const D = await device("new-app-D");
   await D.encryptSetup(); await D.add("d1");
   const hint = await D.syncSetup(NEW);
@@ -239,8 +243,9 @@ console.log("\n--- (3) NEW app × NEW Worker: generations, 304, 412 → pull →
   // the first push returned, not absolute.
   const gen = async (d) => Number(await d.meta("sync-last-synced-generation"));
   const g1 = await gen(D);
-  const first = D.blocksTrace().find((x) => x.startsWith("PUT"));
-  check(g1 >= 1 && /^PUT 200 ETag=/.test(first) && !/If-Match/.test(first), `first push (no generation yet) → unconditional 200 + ETag (${first}); generation now ${g1} after the setup's pushes`);
+  const t0 = D.blocksTrace();
+  const g0 = Number((t0[0].match(/^GET 200 ETag="g(\d+)"$/) || [])[1]);
+  check(g0 >= 1 && new RegExp(`^PUT 204 If-Match="g${g0}" ETag="g${g0 + 1}"$`).test(t0[1]) && (await D.view()) === null, `first push looks first: GET (the 0-byte blob) → PUT If-Match on its generation → 204, no card (${t0.slice(0, 3).join(" | ")}); generation now ${g1}`);
   await D.add("d2"); await D.settle();
   check(await waitFor(async () => (await gen(D)) === g1 + 1, 5000) && new RegExp(`PUT 204 If-Match="g${g1}" ETag="g${g1 + 1}"`).test(D.blocksTrace().at(-1)), `second push → If-Match "g${g1}" → 204 ETag "g${g1 + 1}": ${D.blocksTrace().at(-1)}`);
   await D.pull(); await D.settle();
@@ -269,7 +274,103 @@ console.log("\n--- (3) NEW app × NEW Worker: generations, 304, 412 → pull →
   check((await D.view()) === null && (await D.entries()).includes("e1") && (await gen(D)) === gE + 2 && !putsD.some((x) => x.includes(`If-Match="g${gE + 2}"`)), `D pulls E's merge: no card, at g${gE + 2}, no re-push (last PUT: ${putsD.at(-1)})`);
 }
 
-} // end of the local-only parts (1)–(3)
+// ============================================================================
+console.log("\n--- (6) M2: a first push never replaces another browser's notes (public repos audit, 2026-12-18)");
+{
+  appRoot = TXTSHELL;
+  const freshWorker = async (name, port) => {
+    const w = startWorker(name, ROOT, port, path.join(scratch, `state-${name}`));
+    const base = `https://localhost:${port}`;
+    const up = await waitFor(async () => (await fetch(`${base}/v1/blocks`)).status === 401, 90000);
+    check(up, `${name} Worker on an empty store up at ${base}`);
+    if (!up) { console.log(w.log.join("").slice(-2000)); process.exit(1); }
+    return base;
+  };
+  const cloud = async (base) => { const r = await fetch(`${base}/v1/blocks`, { headers: { Authorization: `Bearer ${TOKEN}` } }); const b = Buffer.from(await r.arrayBuffer()); return `${r.status} ${r.headers.get("etag")} ${b.length}B ${b.toString("base64").slice(0, 16)}`; };
+  const cloudGen = async (base) => { const r = await fetch(`${base}/v1/blocks`, { headers: { Authorization: `Bearer ${TOKEN}` } }); await r.arrayBuffer(); return Number((r.headers.get("etag") || "").replace(/\D/g, "")); };
+  const lastPut = (d) => d.blocksTrace().filter((x) => x.startsWith("PUT")).at(-1) || "(none)";
+  const setupOnly = async (d, base) => {
+    await d.cmd("/sync setup"); await waitFor(() => d.view().then((v) => v === "sync-setup"));
+    await d.fill("url", base); await d.fill("token", TOKEN); await d.click("submit");
+    await waitFor(() => d.hint().then((h) => /^(Synced|Uploaded|Sync failed|Sync auth failed|Your Worker already has notes|Checking the copy)/.test(h)), 15000);
+    await sleep(500);
+    return d.hint();
+  };
+  const W6 = await freshWorker("m2", NEW_PORT + 4);
+
+  // (a) the first browser on an empty Worker
+  const F = await device("m2-F"); await F.encryptSetup(); await F.add("f1");
+  check(/^Synced — 1 note/.test(await setupOnly(F, W6)) && (await F.view()) === null, `F, first browser: "${await F.hint()}"`);
+  check(/^GET 404/.test(F.blocksTrace()[0]) && /^PUT 204 If-Match="g0" ETag="g1"/.test(F.blocksTrace()[1]), `empty Worker: GET 404 → PUT If-Match "g0" → 204 (${F.blocksTrace().slice(0, 3).join(" | ")})`);
+
+  // (b) a browser with its own notes: the card, nothing uploaded
+  const G = await device("m2-G"); await G.encryptSetup(); await G.add("g-own");
+  const before = await cloud(W6);
+  const hintG = await setupOnly(G, W6);
+  check((await G.view()) === "sync-cloud-taken" && hintG === "Your Worker already has notes — see the card.", `G (own notes) /sync setup → the card; hint "${hintG}"`);
+  check(!G.blocksTrace().some((x) => x.startsWith("PUT")) && (await cloud(W6)) === before, `nothing uploaded: G sent no PUT (${G.blocksTrace().join(" | ")}); the Worker is unchanged (${before})`);
+  check((await G.eval(`lastFailureReason`)) === "push-cloud-taken" && /Sync: Worker has other notes/.test(await G.eval(`syncIndicator.textContent`)), `footer: "${(await G.eval(`syncIndicator.textContent`)).trim()}"`);
+  const card = await G.eval(`vaultOverlay.textContent.replace(/\\s+/g, " ").trim()`);
+  check(card.includes("Your Worker already has notes") && card.includes("/mirror there, /port here") && (await G.eval(`vaultOverlay.querySelector('a').href`)) === "https://github.com/gitkvn/txtshell-sync#connect-txtshell", "the card's words and its guide link");
+  await G.eval(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })), true`); await sleep(200);
+  check((await G.view()) === "sync-cloud-taken", "Esc doesn't dismiss it");
+  await G.add("g-held"); await sleep(2500);
+  check(!G.blocksTrace().some((x) => x.startsWith("PUT")), "a save while the card shows uploads nothing (held)");
+
+  // a Replace the Worker has moved past: 412, the card's message, nothing written; then the real Replace
+  const seen = await G.eval(`state.vaultPending.cloudGeneration`);
+  await F.add("f2"); await F.settle(); await sleep(1200); await F.settle();
+  const moved = await cloud(W6), m = await cloudGen(W6);
+  await G.click("replace"); await waitFor(() => G.eval(`!vaultOverlay.querySelector(".vault-error").hidden`), 10000);
+  const err = await G.eval(`vaultOverlay.querySelector(".vault-error").textContent`);
+  check(m > seen && (await G.view()) === "sync-cloud-taken" && err === "The notes on your Worker just changed. Try again." && lastPut(G) === `PUT 412 If-Match="g${seen}" ETag="g${m}"` && (await cloud(W6)) === moved, `stale Replace (card saw g${seen}, Worker at g${m}) → ${lastPut(G)}, "${err}", the Worker keeps F's newer copy`);
+  await F.settle(); const m2 = await cloudGen(W6);
+  check((await G.eval(`state.vaultPending.cloudGeneration`)) === m2, `after the 412 the card re-read the Worker's generation (g${m2})`);
+  await G.click("replace"); await waitFor(() => G.view().then((v) => v === null), 10000); await G.settle();
+  const afterReplace = G.blocksTrace().slice(G.blocksTrace().lastIndexOf(G.blocksTrace().filter((x) => /^PUT 412/.test(x)).at(-1)) + 1).filter((x) => x.startsWith("PUT"));
+  check(/^Replaced the Worker's notes with this browser's\.$|^Synced/.test(await G.hint()) && afterReplace[0] === `PUT 204 If-Match="g${m2}" ETag="g${m2 + 1}"` && (afterReplace[1] || "").startsWith(`PUT 204 If-Match="g${m2 + 1}"`), `Replace again → ${afterReplace.join(" → ")} (then the save held behind the card goes up, conditional)`);
+  await G.add("g-after"); await G.settle(); await sleep(1200); await G.settle();
+  const gAfter = Number((lastPut(G).match(/^PUT 204 If-Match="g(\d+)"/) || [])[1]);
+  check(gAfter >= m2 + 2, `G syncs normally afterwards (${lastPut(G)})`);
+
+  // F has synced before: the Worker it knew was replaced → today's Key mismatch card, whose Replace now works
+  const k = await cloudGen(W6);
+  await F.pull();
+  check(await waitFor(() => F.view().then((v) => v === "key-mismatch")), "F (synced before) → Key mismatch, as before");
+  await F.click("replace"); await waitFor(() => F.view().then((v) => v === null), 10000); await F.settle();
+  check(lastPut(F) === `PUT 204 If-Match="g${k}" ETag="g${k + 1}"` && (await F.hint()) === "Replaced cloud with this device's data.", `Key mismatch's Replace is conditional on the copy it saw (g${k}): ${lastPut(F)}, "${await F.hint()}"`);
+
+  // (c) Stop syncing
+  const H = await device("m2-H"); await H.encryptSetup(); await H.add("h-own");
+  await setupOnly(H, W6);
+  check((await H.view()) === "sync-cloud-taken", "H (own notes) → the card");
+  const atStop = await cloud(W6);
+  await H.click("stop"); await waitFor(() => H.view().then((v) => v === null), 10000);
+  check((await H.hint()) === "Sync is off on this browser. Your notes here are unchanged." && !(await H.meta("sync-worker-url")) && !(await H.meta("sync-auth-token")) && (await H.entries()).includes("h-own"), `Stop syncing: "${await H.hint()}"; URL and token gone; notes kept`);
+  const toW6 = () => H.trace.filter((r) => r.url.startsWith(W6)).length; const nH = toW6(); await H.add("h-later"); await sleep(2500);
+  check(toW6() === nH && (await H.eval(`syncIndicator.hidden`)) && (await cloud(W6)) === atStop, "afterwards: no request to the Worker, no footer status, the Worker untouched");
+
+  // (d) two fresh browsers with different keys set up at the same moment: one syncs, the other gets the card
+  const W7 = await freshWorker("m2race", NEW_PORT + 6);
+  const [J, K] = [await device("m2-J"), await device("m2-K")];
+  await J.encryptSetup(); await J.add("j1"); await K.encryptSetup(); await K.add("k1");
+  await Promise.all([setupOnly(J, W7), setupOnly(K, W7)]); await sleep(2500);
+  const views = [await J.view(), await K.view()].sort().join(",");
+  const winner = (await J.view()) === null ? J : K;
+  check(views === ",sync-cloud-taken" && /^Synced/.test(await winner.hint()), `race: one browser synced ("${await winner.hint()}"), the other got the card [${views}] · J ${J.blocksTrace().join(" | ")} · K ${K.blocksTrace().join(" | ")}`);
+
+  // (e) a browser from before generations (none recorded) whose own notes are on the Worker: merged, no card
+  const W8 = await freshWorker("m2legacy", NEW_PORT + 8);
+  const L = await device("m2-L"); await L.encryptSetup(); await L.add("l1");
+  await setupOnly(L, W8);
+  await L.eval(`(selfHostedProbedUrl = null, Promise.all([deleteMeta("sync-last-synced-generation"), deleteMeta("sync-last-synced-hash")]))`);
+  const nL = L.blocksTrace().length;
+  await L.add("l2"); await sleep(1500); await L.settle(); await sleep(1500); await L.settle();
+  const tl = L.blocksTrace().slice(nL);
+  check((await L.view()) === null && /^GET 200/.test(tl[0]) && tl.some((x) => /^PUT 204 If-Match="g\d+"/.test(x)) && Boolean(await L.meta("sync-last-synced-generation")), `no generation recorded, own notes on the Worker → GET, merge, conditional push, no card (${tl.join(" | ")})`);
+}
+
+} // end of the local-only parts (1)–(3) and (6)
 
 // ============================================================================
 console.log(`\n--- (4) G-D5 at the API (${REMOTE ? REMOTE.url : "new Worker, local"}): lenient, 304, concurrent CAS, stale replay, metadata, preflight`);
@@ -339,6 +440,7 @@ if (!REMOTE) {
   check(statuses === "204,412" || statuses === "204,204", `first-upload race: ${statuses === "204,412" ? "local R2 honours etagDoesNotMatch \"*\" — exactly one wins" : "local R2 let both through (documented: the g0 race on a single-user Worker is accepted)"}`);
   void w;
 }
+
 
 console.log(`\n${summary()}`);
 if (!REMOTE) ws.close();

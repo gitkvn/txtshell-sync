@@ -6,7 +6,7 @@ compatibility_date = "2026-01-01"
 binding = "STORAGE"
 bucket_name = "txtshell-sync-storage"
 
-# Kavan's reference deployment (README "Path C"): the same Worker, deployed with its custom domain
+# Our own deployment (sync.txtshell.com; runbook in the private txtshellnotes repo): the same Worker, deployed with its custom domain
 # declared so `wrangler deploy` does not offer to remove it. Self-hosters deploy the top level and
 # never use this environment — their accounts do not own txtshell.com.
 #   npm run deploy:reference   (= wrangler deploy --env reference)
